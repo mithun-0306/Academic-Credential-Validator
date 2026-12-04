@@ -1,0 +1,6 @@
+{
+  "files.exclude": {
+    "demo_reference_model.json": true,
+    ".vscode": true
+  }
+}

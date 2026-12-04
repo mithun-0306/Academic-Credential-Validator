@@ -1,0 +1,25 @@
+{
+  "format_version": 1,
+  "samples": [
+    {
+      "phash": "a5124bb4b5f0654f",
+      "label": "ORIGINAL"
+    },
+    {
+      "phash": "4f1043b4b578574f",
+      "label": "FAKE"
+    },
+    {
+      "phash": "5ca969a90b56d655",
+      "label": "ORIGINAL"
+    },
+    {
+      "phash": "58a16121015efeff",
+      "label": "ORIGINAL"
+    },
+    {
+      "phash": "d456d6a92921d657",
+      "label": "ORIGINAL"
+    }
+  ]
+}
