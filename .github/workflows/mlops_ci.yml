@@ -1,0 +1,30 @@
+name: MLOps smoke validation
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+      - name: Compile Python sources
+        run: python -m compileall -q app.py forensic_engine.py mlops
+      - name: Import telemetry modules
+        run: python -c "import mlops; import mlops.smoke_check"
+      - name: Run lightweight smoke check
+        run: python -m mlops.smoke_check --telemetry-only
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Docker build check
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false

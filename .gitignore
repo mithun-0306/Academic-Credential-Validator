@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local training data, generated baselines, and runtime telemetry
+/CASIA2/
+/academic_records_baseline.csv
+/mlops/logs/
+
+# Large locally managed model artifacts
+*.pth
+*.pt
+*.joblib
+*.pkl

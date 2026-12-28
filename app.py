@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
+import time
 
 import streamlit as st
 from PIL import Image
@@ -21,6 +23,13 @@ from forensic_engine import (
     dataset_status,
     random_dataset_sample,
 )
+from mlops import (
+    AuditLogger,
+    build_component_registry,
+    read_latest_evaluation,
+    summarize_inferences,
+)
+from mlops.logger import read_recent_events
 
 
 st.set_page_config(
@@ -92,8 +101,6 @@ def load_certificate_image(uploaded_file) -> Image.Image:
 
     uploaded_file.seek(0)
     return Image.open(uploaded_file).convert("RGB")
-
-
 def show_status(name: str, available: bool, detail: str) -> None:
     color = "#16a36a" if available else "#d58b17"
     st.markdown(
@@ -181,6 +188,74 @@ def display_result(result: dict, opacity: float) -> None:
             st.markdown(f"- {entry}")
 
 
+def audit_inference(
+    uploaded_file,
+    result: dict,
+    engine: ForensicEngine,
+    latency_ms: float,
+) -> dict:
+    global component_registry
+
+    file_bytes = uploaded_file.getvalue() if uploaded_file is not None else None
+    siamese = result.get("siamese")
+    record = result.get("record")
+    layer_scores = {
+        "cnn_tampering_score": result.get("cnn_score"),
+        "ela_indicator": (
+            result.get("tampering_score")
+            if result.get("cnn_score") is None
+            else None
+        ),
+        "record_consistency_score": (
+            record.consistency_score if record is not None else None
+        ),
+        "record_decision_score": (
+            record.decision_score if record is not None else None
+        ),
+        "record_anomaly": record.is_anomaly if record is not None else None,
+        "siamese_similarity": siamese.get("similarity") if siamese else None,
+        "reference_distance": result.get("reference_distance"),
+        "reference_margin": result.get("reference_margin"),
+        "fused_risk_score": result.get("risk_score"),
+    }
+    layer_decisions = {}
+    cnn_score = result.get("cnn_score")
+    if cnn_score is not None:
+        layer_decisions["tampering_cnn"] = (
+            "FAKE" if cnn_score >= engine.cnn_threshold else "ORIGINAL"
+        )
+    if record is not None:
+        layer_decisions["record_anomaly"] = (
+            "FAKE" if record.is_anomaly else "ORIGINAL"
+        )
+    if siamese is not None:
+        layer_decisions["siamese_reference_match"] = (
+            "ORIGINAL"
+            if siamese["similarity"] >= siamese["threshold"]
+            else "FAKE"
+        )
+    if result.get("reference_label") is not None:
+        layer_decisions["demo_reference"] = result["reference_label"]
+
+    component_registry[:] = build_component_registry(engine)
+    return AuditLogger().log_inference(
+        input_filename=Path(uploaded_file.name).name if uploaded_file else None,
+        input_type=Path(uploaded_file.name).suffix.lower() if uploaded_file else None,
+        input_sha256=(
+            hashlib.sha256(file_bytes).hexdigest()
+            if file_bytes is not None
+            else None
+        ),
+        verdict=result.get("verdict", "REVIEW"),
+        confidence=result.get("confidence"),
+        margin=result.get("reference_margin"),
+        layer_scores=layer_scores,
+        layer_decisions=layer_decisions,
+        latency_ms=latency_ms,
+        components=component_registry,
+    )
+
+
 status = dataset_status()
 if DEMO_REFERENCE_MODEL_PATH.is_file():
     reference_model_stat = DEMO_REFERENCE_MODEL_PATH.stat()
@@ -191,6 +266,7 @@ if DEMO_REFERENCE_MODEL_PATH.is_file():
 else:
     reference_model_stamp = (0, 0)
 engine = get_engine(reference_model_stamp)
+component_registry = build_component_registry(engine)
 
 st.markdown(
     """
@@ -219,12 +295,24 @@ with st.container():
             else:
                 try:
                     image = load_certificate_image(uploaded_file)
+                    inference_started = time.perf_counter()
                     st.session_state["credential_result"] = engine.analyze(
                         image,
                         2019,
                         2023,
                         8.0,
                     )
+                    audit_status = audit_inference(
+                        uploaded_file,
+                        st.session_state["credential_result"],
+                        engine,
+                        (time.perf_counter() - inference_started) * 1000.0,
+                    )
+                    if not audit_status["success"]:
+                        st.warning(
+                            "Inference completed, but audit logging was incomplete: "
+                            + "; ".join(audit_status["errors"])
+                        )
                     st.session_state["credential_result_stamp"] = reference_model_stamp
                     st.session_state.pop("casia_demo", None)
                 except (RuntimeError, ValueError, OSError, TypeError) as exc:
@@ -241,12 +329,24 @@ with st.container():
         else:
             try:
                 image = load_certificate_image(uploaded_file)
+                inference_started = time.perf_counter()
                 st.session_state["credential_result"] = engine.analyze(
                     image,
                     2019,
                     2023,
                     8.0,
                 )
+                audit_status = audit_inference(
+                    uploaded_file,
+                    st.session_state["credential_result"],
+                    engine,
+                    (time.perf_counter() - inference_started) * 1000.0,
+                )
+                if not audit_status["success"]:
+                    st.warning(
+                        "Inference completed, but audit logging was incomplete: "
+                        + "; ".join(audit_status["errors"])
+                    )
                 st.session_state["credential_result_stamp"] = reference_model_stamp
             except (RuntimeError, ValueError, OSError, TypeError) as exc:
                 st.error(f"Validation could not be refreshed: {exc}")
@@ -275,4 +375,144 @@ with st.container():
                 """,
                 unsafe_allow_html=True,
             )
+
+with st.expander("MLOps & Layer Telemetry", expanded=False):
+    st.caption(
+        "Local artifact registry and observational audit summaries. "
+        "Missing validation metrics remain uncomputed."
+    )
+    st.dataframe(component_registry, width="stretch", hide_index=True)
+    try:
+        audit_events, malformed_events = read_recent_events(limit=500)
+    except OSError as exc:
+        st.error(f"Could not read local audit logs: {exc}")
+        audit_events, malformed_events = [], 0
+
+    summary = summarize_inferences(audit_events)
+    metric_columns = st.columns(4)
+    metric_columns[0].metric("Logged inferences", summary["inference_count"])
+    metric_columns[1].metric(
+        "Average latency",
+        f"{summary['average_latency_ms']:.1f} ms"
+        if summary["average_latency_ms"] is not None
+        else "Uncomputed",
+    )
+    metric_columns[2].metric(
+        "P95 latency",
+        f"{summary['p95_latency_ms']:.1f} ms"
+        if summary["p95_latency_ms"] is not None
+        else "Uncomputed",
+    )
+    metric_columns[3].metric(
+        "Disagreement / review",
+        summary["inter_layer_disagreement_count"],
+        help=(
+            "Union of runs with conflicting ORIGINAL/FAKE layer decisions and "
+            f"runs that ended in or were pushed into REVIEW. Conflicts: "
+            f"{summary['inter_layer_conflict_count']}; review pressure: "
+            f"{summary['review_pressure_count']}."
+        ),
+    )
+    st.write("Verdict distribution", summary["verdict_distribution"])
+    st.write("Average confidence", summary["average_confidence"])
+    st.write("Average layer scores", summary["average_layer_scores"])
+    latest_evaluation = read_latest_evaluation()
+    st.subheader("Latest offline evaluation")
+    if latest_evaluation is None:
+        st.info("Evaluation metrics uncomputed; no evaluation run recorded.")
+    elif latest_evaluation.get("metrics_status") == "uncomputed":
+        st.warning(
+            "Evaluation metrics uncomputed/pending. "
+            + str(
+                latest_evaluation.get(
+                    "dataset_notes",
+                    "No labeled test dataset or ground-truth labels were available.",
+                )
+            )
+        )
+    else:
+        metrics = latest_evaluation.get("metrics", {})
+        metric_columns = st.columns(4)
+        metric_columns[0].metric(
+            "Accuracy",
+            f"{metrics['accuracy']:.3f}" if metrics.get("accuracy") is not None else "Uncomputed",
+        )
+        metric_columns[1].metric(
+            "Precision (FAKE)",
+            f"{metrics['fake_precision']:.3f}"
+            if metrics.get("fake_precision") is not None
+            else "Uncomputed",
+        )
+        metric_columns[2].metric(
+            "Recall (FAKE)",
+            f"{metrics['fake_recall']:.3f}"
+            if metrics.get("fake_recall") is not None
+            else "Uncomputed",
+        )
+        metric_columns[3].metric(
+            "F1 (FAKE)",
+            f"{metrics['fake_f1']:.3f}"
+            if metrics.get("fake_f1") is not None
+            else "Uncomputed",
+        )
+        st.write("Confusion counts", metrics.get("fake_confusion"))
+        st.write("Average latency (ms)", metrics.get("average_latency_ms"))
+        thresholds = latest_evaluation.get("thresholds", {})
+        st.write("Threshold summary", thresholds)
+        gates = latest_evaluation.get("gates", {})
+        if gates:
+            gate_state = gates.get("status", "uncomputed")
+            if gate_state == "passed":
+                st.success("Offline gate: passed")
+            elif gate_state == "failed":
+                st.error("Offline gate: failed")
+            elif gate_state == "pending":
+                st.warning("Offline gate: pending")
+            else:
+                st.info("Offline gate: not configured")
+            st.write("Gate details", gates)
+        st.caption(
+            f"Evaluation run: {latest_evaluation.get('timestamp', 'unknown')}"
+        )
+    if summary["daily"]:
+        st.dataframe(summary["daily"], width="stretch", hide_index=True)
+    if malformed_events:
+        st.warning(f"Skipped {malformed_events} malformed JSONL audit row(s).")
+    if audit_events:
+        st.dataframe(
+            [
+                {
+                    "timestamp": event.get("timestamp"),
+                    "event_type": event.get("event_type"),
+                    "name / input": event.get("name") or event.get("input_filename"),
+                    "verdict": event.get("verdict"),
+                    "confidence": event.get("confidence"),
+                    "latency_ms": event.get("latency_ms"),
+                    "layer_decisions": event.get("layer_decisions"),
+                }
+                for event in reversed(audit_events[-20:])
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+    else:
+        st.info("No experiment or inference audit records yet.")
+
+    jsonl_path = AuditLogger().jsonl_path
+    csv_path = AuditLogger().csv_path
+    download_columns = st.columns(2)
+    for column, path, label, mime in (
+        (download_columns[0], jsonl_path, "Download JSONL audit", "application/x-ndjson"),
+        (download_columns[1], csv_path, "Download CSV audit", "text/csv"),
+    ):
+        if path.is_file():
+            column.download_button(
+                label,
+                data=path.read_bytes(),
+                file_name=path.name,
+                mime=mime,
+                width="stretch",
+            )
+        else:
+            column.caption(f"{label}: no log file yet.")
 

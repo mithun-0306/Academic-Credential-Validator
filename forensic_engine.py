@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import json
+import pickle
 from pathlib import Path
 from typing import Any
 import io
@@ -313,12 +314,12 @@ def _prepare_seal(image: Image.Image) -> torch.Tensor:
     return torch.from_numpy(array[None, None, :, :].copy())
 
 
-def _find_anchor_images() -> list[Path]:
-    if not ANCHOR_DIR.is_dir():
+def _find_anchor_images(anchor_dir: Path = ANCHOR_DIR) -> list[Path]:
+    if not anchor_dir.is_dir():
         return []
     return sorted(
         path
-        for path in ANCHOR_DIR.iterdir()
+        for path in anchor_dir.iterdir()
         if path.is_file() and path.suffix.lower() in SUPPORTED_IMAGE_SUFFIXES
     )
 
@@ -340,9 +341,23 @@ class ForensicEngine:
         self.cnn_threshold = 0.5
         self.siamese_model: SiameseNetwork | None = None
         self.siamese_error: str | None = None
+        self.anchor_error: str | None = None
         self.siamese_threshold = 75.0
-        self.demo_reference_labels = _load_demo_reference_model()
-        self.anchor_paths = _find_anchor_images()
+        self.model_path = model_path
+        self.siamese_model_path = SIAMESE_MODEL_PATH
+        self.anchor_dir = ANCHOR_DIR
+        self.reference_model_path = DEMO_REFERENCE_MODEL_PATH
+        self.demo_reference_error: str | None = None
+        try:
+            self.demo_reference_labels = _load_demo_reference_model(
+                self.reference_model_path
+            )
+        except (OSError, ValueError) as exc:
+            self.demo_reference_labels = {}
+            self.demo_reference_error = (
+                f"Could not load {self.reference_model_path.name}: {exc}"
+            )
+        self.anchor_paths = _find_anchor_images(self.anchor_dir)
 
         if model_path.is_file():
             try:
@@ -358,18 +373,27 @@ class ForensicEngine:
                         self.cnn_threshold = float(
                             np.clip(float(threshold), 0.05, 0.95)
                         )
-            except (RuntimeError, ValueError, OSError) as exc:
+            except (
+                RuntimeError,
+                ValueError,
+                OSError,
+                pickle.UnpicklingError,
+                EOFError,
+                IndexError,
+            ) as exc:
                 self.cnn_error = f"Could not load {model_path.name}: {exc}"
         else:
             self.cnn_error = f"CNN checkpoint not found: {model_path.name}"
 
-        if SIAMESE_MODEL_PATH.is_file() and self.anchor_paths:
+        if self.siamese_model_path.is_file() and self.anchor_paths:
             try:
                 checkpoint_payload = torch.load(
-                    SIAMESE_MODEL_PATH, map_location="cpu", weights_only=True
+                    self.siamese_model_path, map_location="cpu", weights_only=True
                 )
                 model = SiameseNetwork()
-                model.load_state_dict(_load_weights(SIAMESE_MODEL_PATH), strict=True)
+                model.load_state_dict(
+                    _load_weights(self.siamese_model_path), strict=True
+                )
                 self.siamese_model = model.to(self.device).eval()
                 if isinstance(checkpoint_payload, dict):
                     threshold = checkpoint_payload.get("decision_threshold")
@@ -377,10 +401,21 @@ class ForensicEngine:
                         self.siamese_threshold = float(
                             np.clip(float(threshold), 40.0, 95.0)
                         )
-            except (RuntimeError, ValueError, OSError) as exc:
-                self.siamese_error = f"Could not load {SIAMESE_MODEL_PATH.name}: {exc}"
-        elif not SIAMESE_MODEL_PATH.is_file():
-            self.siamese_error = f"Siamese checkpoint not found: {SIAMESE_MODEL_PATH.name}"
+            except (
+                RuntimeError,
+                ValueError,
+                OSError,
+                pickle.UnpicklingError,
+                EOFError,
+                IndexError,
+            ) as exc:
+                self.siamese_error = (
+                    f"Could not load {self.siamese_model_path.name}: {exc}"
+                )
+        elif not self.siamese_model_path.is_file():
+            self.siamese_error = (
+                f"Siamese checkpoint not found: {self.siamese_model_path.name}"
+            )
         else:
             self.siamese_error = f"No reference images found in {ANCHOR_DIR.name}/"
 
@@ -554,15 +589,25 @@ class ForensicEngine:
         }
 
     def _compare_seal(self, source: Image.Image) -> dict[str, float] | None:
-        if self.siamese_model is None or not self.anchor_paths:
+        if self.siamese_model is None:
+            return None
+        if not self.anchor_paths:
+            if self.anchor_error:
+                self.siamese_error = self.anchor_error
             return None
         upload_tensor = _prepare_seal(source).to(self.device)
         similarities = []
+        valid_anchor_paths = []
+        anchor_errors = []
         with torch.inference_mode():
             upload_embedding = self.siamese_model.forward_once(upload_tensor)
             for anchor_path in self.anchor_paths:
-                with Image.open(anchor_path) as anchor_image:
-                    anchor_tensor = _prepare_seal(anchor_image).to(self.device)
+                try:
+                    with Image.open(anchor_path) as anchor_image:
+                        anchor_tensor = _prepare_seal(anchor_image).to(self.device)
+                except (OSError, ValueError) as exc:
+                    anchor_errors.append(f"{anchor_path.name}: {exc}")
+                    continue
                 anchor_embedding = self.siamese_model.forward_once(anchor_tensor)
                 cosine = float(
                     F.cosine_similarity(
@@ -570,6 +615,18 @@ class ForensicEngine:
                     )[0].item()
                 )
                 similarities.append(cosine)
+                valid_anchor_paths.append(anchor_path)
+        self.anchor_paths = valid_anchor_paths
+        self.anchor_error = (
+            "One or more reference anchors could not be loaded: "
+            + "; ".join(anchor_errors)
+            if anchor_errors
+            else None
+        )
+        if not similarities:
+            self.siamese_error = self.anchor_error or "No usable reference anchors."
+            return None
+        self.siamese_error = None
         cosine = max(similarities)
         return {
             "similarity": float(np.clip((cosine + 1.0) * 50.0, 0, 100)),
