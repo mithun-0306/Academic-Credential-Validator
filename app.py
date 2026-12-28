@@ -67,6 +67,14 @@ st.markdown(
     .status-dot { width:.58rem; height:.58rem; border-radius:50%; display:inline-block; }
     div[data-testid="stMetric"] { background:white; border:1px solid var(--line); padding:1rem;
       border-radius:14px; box-shadow:0 6px 24px rgba(34,54,86,.035); }
+    div[data-testid="stMetric"] [data-testid="stMetricLabel"] p,
+    div[data-testid="stMetric"] [data-testid="stMetricLabel"] {
+      color:#4d5c73 !important; opacity:1 !important;
+    }
+    div[data-testid="stMetric"] [data-testid="stMetricValue"],
+    div[data-testid="stMetric"] [data-testid="stMetricValue"] * {
+      color:#17243a !important; opacity:1 !important; font-weight:700;
+    }
     div[data-testid="stTabs"] button { font-weight:700; }
     section[data-testid="stSidebar"] { background:#f9fbfe; border-right:1px solid #e5ebf3; }
     .stButton>button[kind="primary"] { border-radius:10px; font-weight:700; }
