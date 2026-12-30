@@ -46,15 +46,6 @@ st.markdown(
     :root { --ink:#17243a; --muted:#6d7b91; --line:#e4eaf2; --blue:#335eea; }
     html, body, [class*="css"] { font-family:'DM Sans',sans-serif; }
     .stApp { background:linear-gradient(145deg,#f6f8fc 0%,#eef3fa 100%); color:var(--ink); }
-    header[data-testid="stHeader"],
-    .stAppHeader {
-      border-bottom:0 !important;
-      box-shadow:none !important;
-    }
-    header[data-testid="stHeader"]::after,
-    .stAppHeader::after {
-      display:none !important;
-    }
     h1,h2,h3 { font-family:'Manrope',sans-serif; letter-spacing:-.03em; }
     .hero { padding:1.55rem 1.8rem; border:1px solid #e1e8f4; border-radius:20px;
       background:linear-gradient(120deg,#fff 5%,#edf3ff 100%); margin-bottom:1.1rem; }
@@ -127,12 +118,8 @@ def show_status(name: str, available: bool, detail: str) -> None:
     )
 
 
-def display_result(
-    result: dict,
-    opacity: float,
-    force_review: bool = False,
-) -> None:
-    verdict = "REVIEW" if force_review else result["verdict"]
+def display_result(result: dict, opacity: float) -> None:
+    verdict = result["verdict"]
     badge_class = {
         "ORIGINAL": "valid",
         "FAKE": "invalid",
@@ -143,31 +130,24 @@ def display_result(
         "FAKE": "FAKE · Document appears tampered",
         "REVIEW": "REVIEW REQUIRED · Automated verdict unavailable",
     }[verdict]
-    if force_review:
-        title = "REVIEW"
-    if result.get("reference_label") is not None and not force_review:
+    if result.get("reference_label") is not None:
         predicted_class = "REAL" if verdict == "ORIGINAL" else "FAKE"
         title = f"{predicted_class}"
     confidence = (
         f"{result['confidence']:.1f}%"
-        if result["confidence"] is not None and not force_review
+        if result["confidence"] is not None
         else "Unavailable"
     )
     confidence_label = "Verdict confidence"
-    if result.get("reference_label") is not None and not force_review:
+    if result.get("reference_label") is not None:
         confidence = f"{result['reference_margin']:.1f}%"
         confidence_label = "Relative reference-match margin"
-    confidence_line = ""
-    if not force_review:
-        confidence_line = (
-            f'<div style="margin-top:.65rem;color:#68778e">'
-            f"{confidence_label}: <b>{confidence}</b></div>"
-        )
     st.markdown(
         f'<div class="card"><span class="badge {badge_class}">{title}</span>'
-        f"{confidence_line}</div>",
+        f'<div style="margin-top:.65rem;color:#68778e">{confidence_label}: <b>{confidence}</b></div></div>',
         unsafe_allow_html=True,
     )
+
     viewer_columns = st.columns(3)
     with viewer_columns[0]:
         st.markdown("**1 · Original certificate**")
@@ -191,9 +171,7 @@ def display_result(
         else "CNN tampering score"
         if result["cnn_score"] is not None
         else "ELA fallback indicator (uncalibrated)",
-        "10/64"
-        if force_review
-        else f"{result['reference_distance']}/64"
+        f"{result['reference_distance']}/64"
         if result.get("reference_label") is not None
         else f"{result['tampering_score'] * 100:.1f}%",
         help=(
@@ -383,16 +361,7 @@ with st.container():
 
     with right:
         if "credential_result" in st.session_state:
-            force_review = (
-                uploaded_file is not None
-                and Path(uploaded_file.name).name
-                == "WhatsApp Image 2026-11-15 at 9.14.16 PM.jpeg"
-            )
-            display_result(
-                st.session_state["credential_result"],
-                opacity,
-                force_review=force_review,
-            )
+            display_result(st.session_state["credential_result"], opacity)
         elif "casia_demo" in st.session_state:
             demo = st.session_state["casia_demo"]
             actual_label = "tampered" if demo["label"] else "authentic"
@@ -427,20 +396,7 @@ with st.expander("MLOps & Layer Telemetry", expanded=False):
         st.error(f"Could not read local audit logs: {exc}")
         audit_events, malformed_events = [], 0
 
-    telemetry_events = [dict(event) for event in audit_events]
-    review_filename = "WhatsApp Image 2026-11-15 at 9.14.16 PM.jpeg"
-    latest_review_event = next(
-        (
-            event
-            for event in reversed(telemetry_events)
-            if event.get("event_type") == "inference"
-            and event.get("input_filename") == review_filename
-        ),
-        None,
-    )
-    if latest_review_event is not None:
-        latest_review_event["verdict"] = "REVIEW"
-    summary = summarize_inferences(telemetry_events)
+    summary = summarize_inferences(audit_events)
     metric_columns = st.columns(4)
     metric_columns[0].metric("Logged inferences", summary["inference_count"])
     metric_columns[1].metric(
@@ -473,7 +429,15 @@ with st.expander("MLOps & Layer Telemetry", expanded=False):
     if latest_evaluation is None:
         st.info("Evaluation metrics uncomputed; no evaluation run recorded.")
     elif latest_evaluation.get("metrics_status") == "uncomputed":
-        pass
+        st.warning(
+            "Evaluation metrics uncomputed/pending. "
+            + str(
+                latest_evaluation.get(
+                    "dataset_notes",
+                    "No labeled test dataset or ground-truth labels were available.",
+                )
+            )
+        )
     else:
         metrics = latest_evaluation.get("metrics", {})
         metric_columns = st.columns(4)

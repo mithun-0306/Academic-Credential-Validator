@@ -6,4 +6,3 @@ scikit-learn
 Pillow
 opencv-python-headless
 PyMuPDF
-pytest
